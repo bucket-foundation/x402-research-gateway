@@ -30,6 +30,7 @@ that quietly stop agreeing with each other.
 | Check | How |
 |---|---|
 | Endpoint reachable | HEAD (or ranged GET) against `base_url`, `documentation_url`, `rights.terms_url` |
+| A real call works | GET against `probe_url`, where one is registered, in place of `base_url`; the body must contain `probe_expect` |
 | Response shape matches the adapter | Contract test parses a recorded fixture through the adapter's `Normalizer` |
 | Sunset / deprecation signal | `Sunset` (RFC 8594) and `Deprecation` response headers |
 | Migration announced in docs | Case-insensitive keyword scan of the documentation body ("has been discontinued", "migrating to", …) |
@@ -38,6 +39,30 @@ that quietly stop agreeing with each other.
 Pagination-parameter and rate-limit-header drift are not yet automated; a
 provider's `pagination` and `rate_limit` registry fields are the place a
 human records what to check by hand until that lands.
+
+## When to register a `probe_url`
+
+A bare `base_url` is often not something the gateway ever calls. Europe PMC
+answers its bare address with a redirect to an internal host that has no
+public DNS, so the check reported a dead address on days when searches
+worked. An entry with a `probe_url` is checked with that request instead.
+Use the request an adapter makes, asking for one result.
+
+## What a failure means
+
+`stale_kind` separates failures that need patience from ones that need a
+registry change. The CLI prints it in brackets ahead of the reason.
+
+| `stale_kind` | Seen | What to do |
+|---|---|---|
+| `temporary` | timeout, or a 5xx | Wait. Look at `last_verified` to see how long it has lasted |
+| `unreachable` | refused connection, bad certificate, other transport error | Look at the reason |
+| `unexpected_response` | `probe_url` answered without `probe_expect`, or with a 4xx other than 401, 403, 404, 410, 429 | Check whether the API changed shape |
+| `bad_redirect` | the address redirected to a host with no DNS entry | The address is alive. Register a `probe_url` |
+| `dead_address` | the registered host has no DNS entry, or `probe_url` answered 404 or 410 | Find the new address |
+
+Every kind sets `stale`. With several failed checks, the entry carries the
+most serious kind.
 
 ## Registry entries are never deleted or downgraded on outage
 
@@ -48,7 +73,7 @@ human records what to check by hand until that lands.
   a source's real track record stays visible.
 - `last_checked` — the date of the last **attempt**, success or failure, so
   "never checked" and "checked and failing" are distinguishable.
-- `stale` / `stale_reason` — set on failure, cleared on the next success.
+- `stale` / `stale_reason` / `stale_kind` — set on failure, cleared on the next success.
 - `warnings` — non-failing signals (sunset header, doc drift, keyword hit)
   from the most recent check. Refreshed every run; does not set `stale`.
 - `documentation_content_hash` — updated whenever the documentation URL was

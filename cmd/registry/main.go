@@ -181,7 +181,7 @@ func cmdHealth(args []string) error {
 		fmt.Printf("%-8s %-24s last_verified=%-12s last_checked=%s\n",
 			state, p.ProviderID, lastVerified, orNever(p.LastChecked))
 		if p.Stale && p.StaleReason != "" {
-			fmt.Printf("           %s\n", p.StaleReason)
+			fmt.Printf("           %s\n", withKind(p.StaleKind, p.StaleReason))
 		}
 		for _, w := range p.Warnings {
 			fmt.Printf("           warning: %s\n", w)
@@ -190,6 +190,15 @@ func cmdHealth(args []string) error {
 	fmt.Printf("\n%d operational provider(s): %d stale, %d with warnings\n",
 		len(r.Operational()), staleCount, warnCount)
 	return nil
+}
+
+// withKind leads a stale reason with what sort of failure it was. Entries
+// recorded before stale_kind existed have none.
+func withKind(k registry.FailureKind, reason string) string {
+	if k == "" {
+		return reason
+	}
+	return fmt.Sprintf("[%s] %s", k, reason)
 }
 
 func orNever(s string) string {
@@ -237,7 +246,7 @@ func cmdVerify(args []string) error {
 		case !res.OK:
 			stale++
 			p, _ := r.Get(res.ProviderID)
-			fmt.Printf("STALE %s: %s\n", res.ProviderID, p.StaleReason)
+			fmt.Printf("STALE %s: %s\n", res.ProviderID, withKind(p.StaleKind, p.StaleReason))
 		case len(res.Warnings) > 0:
 			warned++
 			fmt.Printf("WARN  %s:\n", res.ProviderID)

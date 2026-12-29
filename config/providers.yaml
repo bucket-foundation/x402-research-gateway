@@ -1051,6 +1051,10 @@ providers:
     coverage: "PubMed + preprints + Agricola + patents"
     corpus_size: "~43M (2026)"
     base_url: "https://www.ebi.ac.uk/europepmc/webservices/rest"
+    # The bare base_url redirects to an internal host, so the health check
+    # makes the epmc-search call instead.
+    probe_url: "https://www.ebi.ac.uk/europepmc/webservices/rest/search?query=p53&format=json&resultType=core&pageSize=1"
+    probe_expect: "\"resultList\""
     source_prefix: "epmc"
     canonical_url: "https://europepmc.org/article/{src}/{id}"
     tier_fit: "raw, query"

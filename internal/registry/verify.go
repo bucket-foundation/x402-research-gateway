@@ -4,9 +4,12 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"sort"
 	"strings"
 	"time"
@@ -30,6 +33,73 @@ var sunsetKeywords = []string{
 	"end of life", "end-of-life",
 }
 
+// FailureKind separates the ways a check can fail. They call for different
+// responses: a temporary failure needs patience, a dead address needs a
+// registry change.
+type FailureKind string
+
+const (
+	// FailureTemporary is a timeout or a 5xx. The address is still served.
+	FailureTemporary FailureKind = "temporary"
+	// FailureUnreachable is any other transport failure: a refused
+	// connection, a bad certificate. It does not say which of the other
+	// kinds it will turn out to be.
+	FailureUnreachable FailureKind = "unreachable"
+	// FailureUnexpectedResponse means a probe_url answered, but not with
+	// what the gateway asks it for.
+	FailureUnexpectedResponse FailureKind = "unexpected_response"
+	// FailureBadRedirect means the address answered and pointed at a host
+	// that does not exist publicly. The address is alive. Usually the bare
+	// base_url is the wrong thing to check and the entry needs a probe_url.
+	FailureBadRedirect FailureKind = "bad_redirect"
+	// FailureDeadAddress means the registered host has no DNS entry, or a
+	// probe_url answered 404 or 410.
+	FailureDeadAddress FailureKind = "dead_address"
+)
+
+// failureSeverity orders kinds so a provider with several failed checks
+// reports the one that most needs a human.
+var failureSeverity = map[FailureKind]int{
+	FailureTemporary:          1,
+	FailureUnreachable:        2,
+	FailureUnexpectedResponse: 3,
+	FailureBadRedirect:        4,
+	FailureDeadAddress:        5,
+}
+
+// transportFailure classifies an error from requesting target.
+func transportFailure(target string, err error) FailureKind {
+	// NXDOMAIN first: a resolver that times out is a DNSError too, and that
+	// one says nothing about the address.
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) && dnsErr.IsNotFound {
+		// url.Error carries the URL of the last hop, so a different host
+		// means the registered one answered with a redirect.
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) && hostOf(urlErr.URL) != hostOf(target) {
+			return FailureBadRedirect
+		}
+		return FailureDeadAddress
+	}
+	var netErr net.Error
+	if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()) {
+		return FailureTemporary
+	}
+	return FailureUnreachable
+}
+
+func hostOf(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	return strings.ToLower(u.Hostname())
+}
+
+func fetchableURL(raw string) bool {
+	return (strings.HasPrefix(raw, "http://") || strings.HasPrefix(raw, "https://")) && hostOf(raw) != ""
+}
+
 // VerifyResult is the outcome of checking one provider.
 type VerifyResult struct {
 	ProviderID string
@@ -49,12 +119,14 @@ type VerifyResult struct {
 
 // CheckResult is one liveness or drift check.
 type CheckResult struct {
-	// Kind identifies the check: documentation_url, base_url, terms_url,
-	// documentation_drift, sunset_signal.
-	Kind    string
-	URL     string
-	Status  int
-	Err     string
+	// Kind identifies the check: documentation_url, base_url, probe_url,
+	// terms_url, documentation_drift, sunset_signal.
+	Kind   string
+	URL    string
+	Status int
+	Err    string
+	// Failure is what sort of failure this was, empty when the check passed.
+	Failure FailureKind
 	Skipped string // why the check did not run
 	// Warning marks a check that surfaces information without failing the
 	// provider: a Sunset/Deprecation header, a documentation body that
@@ -72,7 +144,7 @@ func (c CheckResult) OK() bool {
 	}
 	// Anything that answers is alive enough for a liveness check. A 401/403
 	// means the endpoint exists and wants credentials, which is not drift.
-	return c.Err == "" && c.Status > 0 && c.Status < 500
+	return c.Failure == "" && c.Err == "" && c.Status > 0 && c.Status < 500
 }
 
 // Verifier performs cheap liveness and drift checks. It is deliberately
@@ -135,11 +207,46 @@ func (v *Verifier) check(ctx context.Context, kind, url string) CheckResult {
 	p, err := v.probe(ctx, url, false)
 	if err != nil {
 		res.Err = err.Error()
+		res.Failure = transportFailure(url, err)
 		return res
 	}
 	res.Status = p.status
+	if p.status >= 500 {
+		res.Failure = FailureTemporary
+	}
 	if sunset := sunsetHeaderValue(p.headers); sunset != "" {
 		res.Detail = sunset
+	}
+	return res
+}
+
+// checkProbe makes the request a provider registered as its probe_url and
+// reads the answer. It is stricter than check: this is a real call the
+// gateway depends on, so a 404 means the address moved, where a 404 on a
+// bare base_url means nothing.
+func (v *Verifier) checkProbe(ctx context.Context, target, expect string) CheckResult {
+	res := CheckResult{Kind: "probe_url", URL: target}
+	p, err := v.probe(ctx, target, true)
+	if err != nil {
+		res.Err = err.Error()
+		res.Failure = transportFailure(target, err)
+		return res
+	}
+	res.Status = p.status
+	res.Detail = sunsetHeaderValue(p.headers)
+	switch {
+	case p.status >= 500:
+		res.Failure = FailureTemporary
+	case p.status == http.StatusNotFound || p.status == http.StatusGone:
+		res.Failure = FailureDeadAddress
+	case p.status == http.StatusUnauthorized || p.status == http.StatusForbidden ||
+		p.status == http.StatusTooManyRequests:
+		// The endpoint is there and is declining this caller.
+	case p.status < 200 || p.status >= 300:
+		res.Failure = FailureUnexpectedResponse
+	case expect != "" && !strings.Contains(string(p.body), expect):
+		res.Failure = FailureUnexpectedResponse
+		res.Err = fmt.Sprintf("answered %d without %q in the body", p.status, expect)
 	}
 	return res
 }
@@ -243,14 +350,20 @@ func (v *Verifier) VerifyProvider(ctx context.Context, p *Provider) VerifyResult
 		{"base_url", p.BaseURL},
 		{"terms_url", p.Rights.TermsURL},
 	} {
-		r := v.check(ctx, c.kind, c.url)
+		var r CheckResult
+		if c.kind == "base_url" && p.ProbeURL != "" {
+			// In place of the bare address, not as well as it.
+			r = v.checkProbe(ctx, p.ProbeURL, p.ProbeExpect)
+		} else {
+			r = v.check(ctx, c.kind, c.url)
+		}
 		out.Checks = append(out.Checks, r)
 		if r.Detail != "" {
 			// A sunset/deprecation header on any of these URLs is a warning,
 			// not a failure: the endpoint answered, it is telling us it
 			// won't for much longer.
 			out.Warnings = append(out.Warnings, CheckResult{
-				Kind: c.kind + "_sunset_signal", URL: c.url, Warning: true, Detail: r.Detail,
+				Kind: r.Kind + "_sunset_signal", URL: r.URL, Warning: true, Detail: r.Detail,
 			})
 		}
 		if !r.OK() {
@@ -350,9 +463,11 @@ func (v *Verifier) Verify(ctx context.Context, r *Registry, only []string) ([]Ve
 			p.LastVerified = today
 			p.Stale = false
 			p.StaleReason = ""
+			p.StaleKind = ""
 		} else {
 			p.Stale = true
 			p.StaleReason = summarize(res)
+			p.StaleKind = res.FailureKind()
 		}
 		if res.newDocumentationHash != "" {
 			p.DocumentationContentHash = res.newDocumentationHash
@@ -386,10 +501,26 @@ func warningStrings(warnings []CheckResult) []string {
 	return out
 }
 
+// FailureKind is the most serious kind among a provider's failed checks,
+// empty when everything passed.
+func (res VerifyResult) FailureKind() FailureKind {
+	var worst FailureKind
+	for _, c := range res.Checks {
+		if !c.OK() && failureSeverity[c.Failure] > failureSeverity[worst] {
+			worst = c.Failure
+		}
+	}
+	return worst
+}
+
 func summarize(res VerifyResult) string {
 	var parts []string
 	for _, c := range res.Checks {
 		if c.OK() {
+			continue
+		}
+		if c.Err != "" && c.Status > 0 {
+			parts = append(parts, fmt.Sprintf("%s %s", c.Kind, c.Err))
 			continue
 		}
 		if c.Err != "" {

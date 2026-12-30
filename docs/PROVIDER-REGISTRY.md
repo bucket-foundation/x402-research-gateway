@@ -83,6 +83,8 @@ back to a one-byte ranged `GET`), identifies the gateway with a contact URL,
 and pauses between providers.
 
 - A `401` or `403` counts as alive: the endpoint exists and wants credentials.
+- An entry with a `probe_url` is checked with that one real call in place of its
+  bare `base_url`. See [HEALTH.md](HEALTH.md) for that and for `stale_kind`.
 - Excluded and sunset sources are never contacted.
 - Failure flags the entry `stale` with a reason and records `last_verified`.
   **It never deletes an entry** — an upstream being briefly down is not

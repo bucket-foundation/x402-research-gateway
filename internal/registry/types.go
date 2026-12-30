@@ -11,7 +11,10 @@
 // content.
 package registry
 
-import "fmt"
+import (
+	"fmt"
+	"strings"
+)
 
 // ProviderType records what a source *is*. A classification is not
 // automatically an ontology, and a dataset repository is not a literature
@@ -307,6 +310,15 @@ type Provider struct {
 
 	DocumentationURL string `yaml:"documentation_url,omitempty" json:"documentation_url,omitempty"`
 	BaseURL          string `yaml:"base_url,omitempty" json:"base_url,omitempty"`
+	// ProbeURL is a real, cheap request the health check makes in place of
+	// the bare base_url. Set it where the bare address does not answer the
+	// way the endpoints under it do. Europe PMC redirects its bare base to
+	// an internal host, so checking base_url reports a dead address while
+	// every search works.
+	ProbeURL string `yaml:"probe_url,omitempty" json:"probe_url,omitempty"`
+	// ProbeExpect is text a good answer to ProbeURL must contain, so an
+	// error page served with a 200 does not count as healthy.
+	ProbeExpect string `yaml:"probe_expect,omitempty" json:"probe_expect,omitempty"`
 
 	// Auth is the access model: none, email-header, api-key, oauth, paid.
 	Auth      string `yaml:"auth,omitempty" json:"auth,omitempty"`
@@ -357,6 +369,9 @@ type Provider struct {
 	// search; it flags it, so an outage is visible without being destructive.
 	Stale       bool   `yaml:"stale,omitempty" json:"stale,omitempty"`
 	StaleReason string `yaml:"stale_reason,omitempty" json:"stale_reason,omitempty"`
+	// StaleKind says what sort of failure it was, so a slow
+	// upstream does not read like an address that has gone away.
+	StaleKind FailureKind `yaml:"stale_kind,omitempty" json:"stale_kind,omitempty"`
 	// DocumentationContentHash is the sha256 of the documentation_url body
 	// as of the last successful fetch, used to detect that the docs changed
 	// materially since last_verified without storing the docs themselves.
@@ -457,6 +472,14 @@ func (p Provider) Validate() []error {
 		p.Sync.HasMode(SyncIncrementalCursor) || p.Sync.HasMode(SyncDateWindow)
 	if incrementalModes && !p.IncrementalUpdates {
 		errs = append(errs, fmt.Errorf("%s: sync declares an incremental mode but incremental_updates is false", p.ProviderID))
+	}
+
+	// A probe that cannot run would be skipped, and a skipped check passes.
+	if p.ProbeURL != "" && (!fetchableURL(p.ProbeURL) || strings.Contains(p.ProbeURL, "{")) {
+		errs = append(errs, fmt.Errorf("%s: probe_url must be a complete http(s) URL", p.ProviderID))
+	}
+	if p.ProbeExpect != "" && p.ProbeURL == "" {
+		errs = append(errs, fmt.Errorf("%s: probe_expect needs a probe_url", p.ProviderID))
 	}
 
 	// A provider serving traffic has to be reachable and attributable.
